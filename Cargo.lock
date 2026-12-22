@@ -669,12 +669,13 @@ source = "git+https://github.com/array2d/kvspace.git?rev=fe5441d28a690252307bbe9
 
 [[package]]
 name = "kvspace-durable"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "errno",
  "kvspace",
  "libc",
  "object_store",
+ "ring",
  "tempfile",
  "thiserror",
  "tokio",
