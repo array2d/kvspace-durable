@@ -19,7 +19,7 @@ fn report(result: thread::Result<Result<(), Error>>) {
     set_errno(Errno(match result {
         Ok(Ok(())) => 0,
         Ok(Err(Error::Conflict)) => libc::EAGAIN,
-        Ok(Err(Error::Address | Error::Snapshot)) => libc::EINVAL,
+        Ok(Err(Error::Address | Error::InvalidNode | Error::ObjectKey)) => libc::EINVAL,
         _ => libc::EIO,
     }));
 }

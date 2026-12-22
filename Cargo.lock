@@ -675,6 +675,7 @@ dependencies = [
  "kvspace",
  "libc",
  "object_store",
+ "ring",
  "tempfile",
  "thiserror",
  "tokio",

@@ -1,6 +1,6 @@
 # kvspace-durable
 
-KVSpace v0.3.40 owns the in-memory tree, typed paths, anchors and value allocation. This library persists a whole tree to one S3 object. Each open creates a private shared-memory store. A missing object starts an empty tree. Create the bucket before opening the store.
+KVSpace v0.3.40 owns the in-memory tree, typed paths, anchors and value allocation. Each key has its own S3 object. Each directory stores its immediate child names. Opening a space reconstructs a private shared-memory tree from the root index. A missing root starts an empty tree. Create the bucket before opening the store.
 
 ## C interface
 
@@ -37,8 +37,8 @@ mapped addresses are local to this connection. Each open C connection owns
 a worker thread for S3 operations. All key operations run directly in the
 calling thread. Finish all reads and writes before calling `kvspaceClose`.
 
-The original C API has no explicit commit call. Closing synchronously publishes
-the entire tree, including direct pointer writes, even for a read-only session.
+The original C API has no explicit commit call. Closing synchronously saves changed nodes, including direct pointer writes.
+A read-only session issues no PUT or DELETE requests.
 The handle is consumed on success or failure. Check `errno` immediately after
 the void close call. Zero signals success, `EAGAIN` signals a conflicting
 commit, and `EIO` signals an I/O failure. Reopen and reconcile after failure.
@@ -74,26 +74,59 @@ to `memory_address()` while the owner lives. Close these connections before
 dropping the owner. Coordinate readers and writers externally and pause changes
 during a commit.
 
-## Durability
+## S3 keys and values
 
-- A successful `commit().await` publishes a complete snapshot. Dropping the
-  Rust owner removes the temporary store and discards uncommitted changes.
-- Each commit checks the object ETag observed at open or last commit. On
-  `Error::Conflict`, reopen and reconcile changes. A transport failure can
-  leave the server outcome unknown. Reopen before retrying.
-- Other open instances keep their own snapshots until reopened. One snapshot
-  needs to fit in memory and within the service's single PUT limit. Every
-  commit traverses the tree and uploads the full snapshot.
-- The object starts with the eight bytes `KVSpace\0` and a little-endian
-  64-bit record count. Each record contains a little-endian 64-bit path byte
-  count, strict UTF-8 path and the complete KVSpace XValue. No mapped
-  addresses, allocator state or anchors are persisted.
-- The 16-byte value header, storage code, body and attributes survive
-  reopening. External resource handles persist as opaque bytes. The caller
-  manages resource lifetime and checks that handles remain usable.
-- Only bound keys have records. Explicit empty directories survive. An implicit
-  directory is reconstructed from its descendants. A leaf and directory with
-  the same name have distinct records.
+Give each space a private prefix. For `s3://example-bucket/project/tree`, the
+root index is `project/tree/`. Append the absolute `KVSPACE_TEXT_STRICT`
+path to the prefix. Leaf `/a` and directory `/a/` are distinct objects.
+The C API accepts binary keys, segments and both text formats. KVSpace
+renders each typed member in strict text for storage. The S3 names
+`project/tree/a/3`, `project/tree/a/@uint32:3` and
+`project/tree/a/%40uint32:3` identify a string, an integer and a literal
+string beginning with an at sign. HTTP percent encoding is handled by the
+S3 client.
+
+The S3 limit is 1,024 UTF-8 bytes including the prefix and separators.
+The object client rejects standalone `.` and `..` segments. An unsupported
+key fails validation before upload. Use a fresh prefix when moving from
+v0.3.33. Its single-object snapshot format requires a separate export.
+
+Each object contains one XValue. A leaf stores the original 16-byte
+header, body and attributes. An index is an inline XValue with the
+directory's attributes. Its body contains, in order,
+
+1. One byte equal to zero for an implicit directory or the explicit
+   directory's storage code plus one.
+2. The little-endian 64-bit length and original bytes of the directory body.
+3. The ordered, NUL-terminated relative strict names of direct children.
+   A trailing slash identifies a child index.
+
+Implicit directories are routing nodes and have no user value. Explicit empty
+directories survive reopening. A handle is stored as opaque bytes. Callers
+retain responsibility for any external resource.
+
+## Commit behavior
+
+The Rust owner publishes changes on `commit().await`. Dropping it discards
+uncommitted changes. Opening reads the reachable objects by following the
+child lists. Commit scans the local tree and fingerprints records to detect
+direct writes through mapped pointers. Unchanged leaves are read in place.
+Only changed objects are buffered for upload.
+
+- Replacing an existing 8-byte leaf with no attributes sends one 24-byte PUT.
+- Adding a child writes the child before updating the immediate parent.
+  Creating intermediate directories also writes their indexes.
+- Deletion checks the previous object ETags, publishes the shortened parent
+  list, then removes unreachable objects. Removing the last member prunes
+  empty implicit ancestors.
+
+Conditional writes protect each object individually. Two writers can change
+different existing leaves. Concurrent edits to one index can conflict.
+Coordinate deletion with writers to that subtree. S3 provides no transaction
+across these requests. Readers opening during a commit can see mixed revisions.
+After a conflict or transport error, reopen and reconcile. A partial commit
+can leave published changes or unreferenced objects. A lost process before
+commit loses its private changes.
 
 ## Build and test
 
