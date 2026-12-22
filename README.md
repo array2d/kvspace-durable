@@ -82,6 +82,9 @@ Use the AWS credential provider chain supported by `object_store`, for example
 `AWS_DEFAULT_REGION`. Set `AWS_ENDPOINT` for an S3-compatible service.
 Use HTTPS in production. Credentials stay out of the S3 address.
 The service must implement conditional PUT with If-Match and If-None-Match.
+Range operations require S3 Range GET, conditional UploadPartCopy and
+CompleteMultipartUpload with If-Match. Check that the service enforces
+these headers before using concurrent writers.
 
 ## S3 keys and values
 
@@ -118,15 +121,32 @@ retain responsibility for any external resource.
 
 A lookup loads only uncached indexes along the path and the requested
 object. Listing a directory uses its child names without fetching their
-values. Recursive copy and deletion load the affected subtrees. The first
-access to a leaf downloads its complete XValue, even for a small body range.
-The cache retains loaded values until the connection closes.
+values. Recursive copy and deletion load the affected subtrees. Full reads,
+mapped access and directory operations load complete records.
+
+For an uncached leaf, `kvspaceRead` and Rust `read` fetch the 16-byte header
+and the requested body interval with Range GET. The connection retains the
+length and ETag. Subsequent reads can request another range without fetching
+the header again. Pending writes are visible to reads in the same connection.
+
+`kvspaceWrite` and Rust `write` use 5 MiB parts aligned to the start of the
+stored XValue, including its header. A write into part of a block fetches the
+block once. Writes covering a whole interior block supply its bytes directly.
+At commit, UploadPart sends changed blocks and UploadPartCopy copies runs of
+unchanged bytes inside S3. CompleteMultipartUpload publishes one object at
+the original key. Small values up to 5 MiB use a conditional PUT. A write
+crossing a block boundary can touch two blocks even for an eight-byte value.
+
+Range reads, source copies and completion check the original ETag. On
+failure the client attempts to abort the upload. Configure a lifecycle rule
+to expire incomplete uploads in case of process or network failure.
 
 Rust publishes on `commit().await`. Dropping the owner discards pending
 changes. Commit fingerprints cached records to detect mapped writes and
 skips unloaded members. A read-only session sends no PUT or DELETE requests.
-A partial write uploads the whole changed XValue. Conditional writes use the
-version observed at the object's first load. Opening a space does not freeze
+For fully mapped leaves of unchanged size, commit compares block fingerprints
+and reuses unchanged parts. New or resized values use a whole-object PUT.
+Conditional writes use the version observed at the object's first load. Opening a space does not freeze
 a snapshot of descendants.
 
 - Replacing an existing 8-byte leaf with no attributes sends one 24-byte PUT.

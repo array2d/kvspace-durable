@@ -336,3 +336,99 @@ async fn subtree_operations_load_only_their_branches() {
         ["target", "target/", "keep/"]
     );
 }
+
+#[tokio::test]
+async fn multipart_copy_and_range_reads() {
+    require_local_server();
+    const PART: usize = 5 * 1024 * 1024;
+    let address = "s3://kvspace-tests/multipart";
+    let key = "/@uint32:3";
+    let mut original = S3Space::open(address).await.unwrap();
+    let mut body = vec![7; 3 * PART];
+    body[43] = 6;
+    body[3 * PART - 1] = 4;
+    original.set(key, &body, &[1, 1, 0, 9], 4).await.unwrap();
+    original.commit().await.unwrap();
+    drop(original);
+    let mut space = S3Space::open(address).await.unwrap();
+    let mut data = [0; 8];
+    space.read(key, &mut data, 43, 0, 8).await.unwrap();
+    assert_eq!(data, [6, 7, 7, 7, 7, 7, 7, 7]);
+    space.write(key, b"abcdefgh", 0, PART, 8).await.unwrap();
+    space.write(key, b"12", 0, PART + 3, 2).await.unwrap();
+    space.read(key, &mut data, PART, 0, 8).await.unwrap();
+    assert_eq!(&data, b"abc12fgh");
+    space.commit().await.unwrap();
+    space.commit().await.unwrap();
+    space.read(key, &mut data, PART, 0, 8).await.unwrap();
+    assert_eq!(&data, b"abc12fgh");
+    body[PART..PART + 8].copy_from_slice(b"abc12fgh");
+    let mut check = S3Space::open(address).await.unwrap();
+    let wire = check.get(key).await.unwrap().unwrap();
+    assert_eq!(wire[10], 4);
+    assert_eq!(&wire[16..16 + body.len()], body.as_slice());
+    assert_eq!(&wire[16 + body.len()..], &[1, 1, 0, 9]);
+}
+
+#[tokio::test]
+async fn conditional_completion_aborts_on_conflict() {
+    require_local_server();
+    let address = "s3://kvspace-tests/abort";
+    let mut space = S3Space::open(address).await.unwrap();
+    space
+        .set("/x", &vec![4; 6 * 1024 * 1024], &[], 0)
+        .await
+        .unwrap();
+    space.commit().await.unwrap();
+    space.write("/x", b"X", 0, 0, 1).await.unwrap();
+    assert!(matches!(space.commit().await, Err(Error::Conflict)));
+    let mut observed = [0; 1];
+    S3Space::open(address)
+        .await
+        .unwrap()
+        .read("/x", &mut observed, 0, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(observed, [4]);
+}
+
+#[tokio::test]
+async fn crossing_part_boundaries_and_promoting_to_mapped_values() {
+    require_local_server();
+    const PART: usize = 5 * 1024 * 1024;
+    let address = "s3://kvspace-tests/crossing";
+    let key = "/dir/树%25";
+    let mut space = S3Space::open(address).await.unwrap();
+    space
+        .set(key, &vec![1; PART * 2 + 32], &[], 0)
+        .await
+        .unwrap();
+    space.commit().await.unwrap();
+    let mut writer = S3Space::open(address).await.unwrap();
+    let mut stale = S3Space::open(address).await.unwrap();
+    let mut output = [0; 6];
+    stale.read(key, &mut output, 0, 0, 6).await.unwrap();
+    let start = PART - 18;
+    writer.write(key, b"abcdef", 0, start, 6).await.unwrap();
+    writer.read(key, &mut output, start, 0, 6).await.unwrap();
+    assert_eq!(&output, b"abcdef");
+    writer.commit().await.unwrap();
+    assert!(matches!(
+        stale.read(key, &mut output, 0, 0, 6).await,
+        Err(Error::Conflict)
+    ));
+    writer
+        .write(key, b"xyz", 0, PART * 2 + 29, 3)
+        .await
+        .unwrap();
+    let wire = writer.get(key).await.unwrap().unwrap();
+    assert_eq!(&wire[16 + start..16 + start + 6], b"abcdef");
+    assert_eq!(&wire[wire.len() - 3..], b"xyz");
+    writer.commit().await.unwrap();
+    let mut reader = S3Space::open(address).await.unwrap();
+    reader
+        .read(key, &mut output, PART * 2 + 26, 0, 6)
+        .await
+        .unwrap();
+    assert_eq!(&output, b"\x01\x01\x01xyz");
+}
