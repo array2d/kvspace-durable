@@ -1,59 +1,119 @@
 # kvspace-durable
 
-[![CI](https://github.com/array2d/kvspace-durable/actions/workflows/ci.yml/badge.svg)](https://github.com/array2d/kvspace-durable/actions/workflows/ci.yml)
+KVSpace v0.3.40 owns the in-memory tree, typed paths, anchors and value allocation. This library persists a whole tree to one S3 object. Each open creates a private shared-memory store. A missing object starts an empty tree. Create the bucket before opening the store.
 
-Rust implementation of the **KVSpace** used by kvlang — the filesystem-style key-value store that serves as kvlang's unified addressing and memory space (keys are paths, values are XValues).
+## C interface
 
-This is one of two standard implementations of the KVSpace contract; the other is [kvspace-c](../kvspace-c). Both expose the same C ABI and the same XValue kindexpr format, so a consumer (the kvlang layout/runtime) switches between them by DSN only.
+The three headers under `include/kvspace` are byte-for-byte copies of the pinned
+KVSpace headers. The build compares them with upstream and links the upstream
+tree, allocator, path conversion and XValue implementation into the shared
+library. Compile the caller once. Link it against either `-lkvspace_durable`
+for S3 or `-lkvspace` for shared memory. Select one library per process.
 
-Backends: `redis://` (default when no scheme is given), `fs://` — selected by DSN scheme in `conn("redis://127.0.0.1:6379")` / `conn("fs:///tmp/kvspace")`.
+```c
+#include <kvspace/kvspace.h>
+#include <kvspace/kvspace_xvalue.h>
+#include <errno.h>
+#include <string.h>
 
-## Build
-
-```bash
-make build       # cargo build --release → libkvspace_durable.so
-make test        # build + tutorial/test.py
+int save_state(void) {
+    void *store = kvspaceConnect("s3://example-bucket/project/tree");
+    if (!store)
+        return -errno;
+    const char key[] = "/vthread/@uint64:47/state";
+    uint64_t offset;
+    int status = kvspaceRealloc(store, key, sizeof key - 1, NULL,
+                                KVSPACE_TEXT_STRICT, 5, 0, &offset);
+    if (status == KVSPACE_OK)
+        memcpy(kvspaceXvalueInProcessAddress(store) + offset + KVSPACE_XVALUE_HEAD_LEN,
+               "ready", 5);
+    kvspaceClose(store);
+    return errno ? -errno : status;
+}
 ```
 
-Crate types: `rlib`, `staticlib`, `cdylib` (`libkvspace_durable.so`).
+`kvspaceConnect` blocks until the tree is restored. The returned handle and
+mapped addresses are local to this connection. Each open C connection owns
+a worker thread for S3 operations. All key operations run directly in the
+calling thread. Finish all reads and writes before calling `kvspaceClose`.
 
-> The `kvspace` CLI is **not** part of this crate — it lives in the [kvspace](../kvspace) repo
-> (`cli/`, drives the dispatch front end so the backend is chosen by DSN).
+The original C API has no explicit commit call. Closing synchronously publishes
+the entire tree, including direct pointer writes, even for a read-only session.
+The handle is consumed on success or failure. Check `errno` immediately after
+the void close call. Zero signals success, `EAGAIN` signals a conflicting
+commit, and `EIO` signals an I/O failure. Reopen and reconcile after failure.
+Exiting without closing loses uncommitted changes.
 
-## ABI
+## Rust interface
 
-C ABI exported from the cdylib (`src/ffi.rs`):
+Run inside a Tokio runtime with the KVSpace shared library on the loader path.
 
-- lifecycle: `kvspaceConnect`, `kvspaceClose`
-- KV read/write: `kvspaceGet` (borrow), `kvspaceGetPart`, `kvspaceGetHead`, synchronous `kvspaceSetValue`, `kvspaceSetPart`, `kvspaceWriteInPlace`, `kvspaceWriteNewPlace`
-- enumerate / delete / copy: `kvspaceListLen`, `kvspaceListAt`, `kvspaceDel`, `kvspaceDelTree`, `kvspaceCp`, `kvspaceCpTree`, `kvspaceCpList`
-- directories / extindex: `kvspaceMkindex`, `kvspaceMkindexExt`, `kvspaceRmindexExt`
-- watch / clear: `kvspaceWatch`, `kvspaceClear`
-- XValue constructors (caller `free()`s; same signatures and bytes as the frontend and `kvspace-c`, `langtype` is written verbatim): `kvspaceNewPtr`, `kvspaceNewChar`, `kvspaceNewBool`, `kvspaceNewInt64`, `kvspaceNewFloat64`
-- shm-only views, always `-2` here (callers fall back to the calls above): `kvspaceXvalueBodyView`, `kvspaceView*`
+```rust
+use kvspace_durable::S3Space;
 
-The same ABI is implemented by `kvspace-c` (`shm://`), so a consumer (e.g. the kvlang layout) switches backends by DSN only, with no code change.
-
-## XValue
-
-The wire format is byte-identical across this backend, `kvspace-c`, and the `kvspace` frontend (`kvspace/xvalue_head.h`), and a value is always one key:
-
-```
-[bodylen:u64 LE @0][attrslen:u16 LE @8][padding:6 @10-15]
-[body: bodylen bytes @16][attr: attrslen bytes]
-attr   = record...                                  (no length prefix; attrslen is in the head)
-record = [tag:u8][len:u16 LE][data]                 tag 1 = langtype, 2+ reserved
-```
-
-- `padding` must be zero; non-zero is rejected.
-- The head carries **no semantics**: the langtype (in the attr region) says what the value is — `*T` pointer, `@T` extension, `[d0,d1,…]T` tensor.
-- `bodylen` is **always the effective byte count**. Capacity is a physical-allocation attribute and does not appear in the wire; a backend that needs it keeps it in its own allocation metadata.
-- An empty langtype means `None` for inline values. Map members and directory children are enumerated from physical key prefixes.
-
-## Tutorial
-
-```bash
-python3 tutorial/test.py
+async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    let mut space = S3Space::open("s3://example-bucket/project/tree").await?;
+    let key = "/vthread/@uint64:47/state";
+    space.memory().set(key, b"ready", &[], 0)
+        .map_err(kvspace_durable::Error::Storage)?;
+    space.commit().await?;
+    Ok(())
+}
 ```
 
-The shell cases cover links, extensions, directory/value coexistence, type variety, and bulk operations. The codec tests compare the wire format across implementations.
+Use the AWS credential provider chain supported by `object_store`, for example
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN` and
+`AWS_DEFAULT_REGION`. Set `AWS_ENDPOINT` for an S3-compatible service.
+Use HTTPS in production. Credentials stay out of the S3 address.
+The service must implement conditional PUT with If-Match and If-None-Match.
+
+`memory()` exposes the upstream KVSpace binding. Use its typed reads, writes,
+listing, copy and delete operations. Native callers can use the borrowed
+`memory().handle()` with the matching KVSpace C headers. Local peers can connect
+to `memory_address()` while the owner lives. Close these connections before
+dropping the owner. Coordinate readers and writers externally and pause changes
+during a commit.
+
+## Durability
+
+- A successful `commit().await` publishes a complete snapshot. Dropping the
+  Rust owner removes the temporary store and discards uncommitted changes.
+- Each commit checks the object ETag observed at open or last commit. On
+  `Error::Conflict`, reopen and reconcile changes. A transport failure can
+  leave the server outcome unknown. Reopen before retrying.
+- Other open instances keep their own snapshots until reopened. One snapshot
+  needs to fit in memory and within the service's single PUT limit. Every
+  commit traverses the tree and uploads the full snapshot.
+- The object starts with the eight bytes `KVSpace\0` and a little-endian
+  64-bit record count. Each record contains a little-endian 64-bit path byte
+  count, strict UTF-8 path and the complete KVSpace XValue. No mapped
+  addresses, allocator state or anchors are persisted.
+- The 16-byte value header, storage code, body and attributes survive
+  reopening. External resource handles persist as opaque bytes. The caller
+  manages resource lifetime and checks that handles remain usable.
+- Only bound keys have records. Explicit empty directories survive. An implicit
+  directory is reconstructed from its descendants. A leaf and directory with
+  the same name have distinct records.
+
+## Build and test
+
+Install Rust stable, Git, CMake, a C compiler and uv. From this repository run
+
+```sh
+make native
+make check
+make test
+make build
+```
+
+The native build uses the same KVSpace commit as the Rust dependency.
+The C library is `target/release/libkvspace_durable.so` on Linux and
+`target/release/libkvspace_durable.dylib` on macOS. The intermediate Rust
+archive is internal. Use the shared library for C callers.
+The test suite links the same compiled C object against both libraries and
+checks all 21 symbols with the upstream export test.
+Tests launch an isolated Moto S3 server on loopback with temporary test
+credentials. GitHub Actions runs the same commands on Linux and macOS.
+
+The previous implementation, tests and workflows are archived under
+`oldhero/`. Its objects and interfaces are outside this format.

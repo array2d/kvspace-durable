@@ -1,20 +1,46 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    services:
-      redis:
-        image: redis
-        ports: [ "6379:6379" ]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
+  storage:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
-      - uses: actions/checkout@v4
-      - name: 构建
-        run: cargo build --release
-      - name: 测试
-        run: cargo test
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - run: make native
+      - run: make check
+      - run: make test
+      - run: make build
+      - name: Package the Linux shared library
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          version="v$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$version"; fi
+          package="kvspace-durable-abi-$version-linux-x86_64"
+          mkdir -p "$package/lib"
+          cp -R include "$package/"
+          cp target/release/libkvspace_durable.so "$package/lib/"
+          printf '{"abi":"%s"}\n' "$version" > "$package/abi-manifest.json"
+          nm -D --defined-only "$package/lib/libkvspace_durable.so" | awk '{print $NF}' | sort > target/public-symbols
+          sort target/symbols | diff -u - target/public-symbols
+          cc -I"$package/include" target/kvspace/tests/test_export_surface.c -L"$package/lib" -lkvspace_durable -o target/check-package
+          LD_LIBRARY_PATH="$PWD/$package/lib" target/check-package
+          tar -czf "$package.tar.gz" "$package"
+          sha256sum "$package.tar.gz" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: linux-x86_64
+          path: |
+            kvspace-durable-abi-*.tar.gz
+            SHA256SUMS
+          if-no-files-found: error
