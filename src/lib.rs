@@ -1,5 +1,13 @@
-pub use kvspace::KVSpace;
+#[cfg(feature = "c-api")]
+mod kvspace {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/memory.rs"));
+}
+
+#[cfg(feature = "c-api")]
+mod ffi;
+
 use kvspace::HEAD_LENGTH;
+pub use kvspace::{attribute, binary_path, path_from_binary, KVSpace};
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
     path::Path,

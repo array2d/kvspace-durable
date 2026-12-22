@@ -11,12 +11,13 @@ native:
 	cmake -S target/kvspace -B target/kvspace/build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release -DCARGO_EXECUTABLE=OFF
 	cmake --build target/kvspace/build --target kvspace --parallel 4
 
-build:
+build: shared
 	cargo build --release --locked
 
-check:
+check: target/memory.rs
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
+	cargo clippy --locked --lib --features c-api -- -D warnings
 
 define test_server
 import os, subprocess
@@ -30,11 +31,103 @@ try:
     environment = {key: value for key, value in os.environ.items() if not key.startswith("AWS_")}
     environment.update(AWS_ENDPOINT=endpoint, AWS_ALLOW_HTTP="true", AWS_DEFAULT_REGION="us-east-1",
                        AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test")
+    subprocess.run(["target/test-memory", "shm://" + os.path.abspath("target/test-store")], check=True)
+    subprocess.run(["target/test-s3", "s3://kvspace-tests/native"], env=environment, check=True)
     subprocess.run(["cargo", "test", "--locked"], env=environment, check=True)
 finally:
     server.stop()
 endef
 export test_server
 
-test:
+test: test-c
 	uv run --no-project --python 3.12 --with 'moto[server]==5.1.17' python -c "$$test_server"
+
+native_source := target/kvspace
+output := target/release
+ifeq ($(shell uname),Darwin)
+library := $(output)/libkvspace_durable.dylib
+shared_flags := -dynamiclib -Wl,-install_name,@rpath/libkvspace_durable.dylib -Wl,-exported_symbols_list,target/exports -framework Security -framework CoreFoundation -framework SystemConfiguration
+else
+library := $(output)/libkvspace_durable.so
+entry_points := -Wl,-u,kvspaceConnect,-u,kvspaceClose
+shared_flags := -shared -Wl,-z,defs,--version-script=target/exports -ldl -lpthread -lm
+endif
+
+.PHONY: shared
+target/memory.rs: $(native_source)/bindings/rust/src/lib.rs
+	sed -e 's/kvspaceConnect/kvspaceMemoryConnect/g' -e 's/kvspaceClose/kvspaceMemoryClose/g' $(native_source)/bindings/rust/src/lib.rs > $@
+
+shared: target/memory.rs
+	diff -r include/kvspace $(native_source)/include/kvspace
+	cargo rustc --locked --release --features c-api --lib --crate-type staticlib
+	awk '/\(const void \*\)&kvspace/{gsub(/.*&|,/, ""); print}' $(native_source)/tests/test_export_surface.c > target/symbols
+ifeq ($(shell uname),Darwin)
+	sed 's/^/_/' target/symbols > target/exports
+else
+	(echo '{ global:'; sed 's/$$/;/' target/symbols; echo 'local: *; };') > target/exports
+endif
+	$(CC) -std=gnu11 -O3 -fPIC -fvisibility=hidden -D_GNU_SOURCE -DkvspaceConnect=kvspaceMemoryConnect -DkvspaceClose=kvspaceMemoryClose -Iinclude -I$(native_source)/build/dependencies/include $(native_source)/src/*.c $(entry_points) $(output)/libkvspace_durable.a $(shared_flags) -o $(library)
+
+define c_client
+#include <kvspace/const.h>
+#include <kvspace/kvspace.h>
+#include <kvspace/kvspace_xvalue.h>
+#include <assert.h>
+#include <string.h>
+
+int main(int count, char **arguments) {
+    assert(count == 2);
+    const char *address = arguments[1];
+    int remote = !strncmp(address, "s3://", 5);
+    if (remote)
+        assert(!kvspaceConnect("shm:///invalid") && errno == EINVAL);
+    void *store = kvspaceConnect(address);
+    assert(store);
+    assert(!kvspaceDeleteTree(store, "/", 1, NULL, KVSPACE_TEXT_STRICT));
+    assert(!kvspaceMakeIndex(store, "/a/", 3, NULL, KVSPACE_TEXT_STRICT));
+    kvspace_anchor_t anchor;
+    assert(!kvspaceAnchorOf(store, "/a/", 3, NULL, KVSPACE_TEXT_STRICT, &anchor));
+    uint64_t offset;
+    assert(!kvspaceRealloc(store, "@uint32:3", 9, &anchor, KVSPACE_TEXT_STRICT, 4, 4, &offset));
+    uint8_t *wire = kvspaceXvalueInProcessAddress(store) + offset;
+    assert(!kvspaceXvalueHeadSetStorage((kvspaceXvalueHead *)wire, KVSPACE_STORAGE_DEVICE_MEMORY));
+    memcpy(wire + KVSPACE_XVALUE_HEAD_LEN, "data\001\001\000X", 8);
+    kvspaceClose(store);
+    assert(!remote || !errno);
+    store = kvspaceConnect(address);
+    assert(store);
+    uint8_t binary[64];
+    uint64_t length;
+    assert(!kvspaceKeyEncode("/a/@uint32:3", 12, NULL, KVSPACE_TEXT_STRICT, binary, sizeof binary, &length));
+    assert(!kvspaceResolveOffset(store, binary, length, NULL, KVSPACE_KEY_BINARY, &offset));
+    wire = kvspaceXvalueInProcessAddress(store) + offset;
+    assert(kvspaceXvalueHeadStorage((kvspaceXvalueHead *)wire) == 3);
+    assert(!memcmp(wire + KVSPACE_XVALUE_HEAD_LEN, "data\001\001\000X", 8));
+    kvspace_listing_t listing = {0};
+    assert(!kvspaceListMembers(store, "/a/", 3, NULL, KVSPACE_TEXT_STRICT, &listing));
+    assert(listing.count == 1);
+    void *stale = remote ? kvspaceConnect(address) : NULL;
+    assert(!kvspaceFree(store, binary, length, NULL, KVSPACE_KEY_BINARY));
+    kvspaceClose(store);
+    if (remote) {
+        assert(!errno && stale);
+        assert(!kvspaceMakeIndex(stale, "/stale/", 7, NULL, KVSPACE_TEXT_STRICT));
+        kvspaceClose(stale);
+        assert(errno == EAGAIN);
+    }
+    store = kvspaceConnect(address);
+    assert(store);
+    assert(kvspaceResolveOffset(store, binary, length, NULL, KVSPACE_KEY_BINARY, &offset) == KVSPACE_MISSING);
+    kvspaceClose(store);
+    return 0;
+}
+endef
+export c_client
+
+.PHONY: test-c
+test-c: shared
+	$(CC) -std=c11 -Iinclude $(native_source)/tests/test_export_surface.c -L$(output) -lkvspace_durable -Wl,-rpath,$(abspath $(output)) -o target/export-surface
+	target/export-surface
+	printf '%s\n' "$$c_client" | $(CC) -std=c11 -Wall -Wextra -Werror -Iinclude -x c -c - -o target/client.o
+	$(CC) target/client.o -L$(output) -lkvspace_durable -Wl,-rpath,$(abspath $(output)) -o target/test-s3
+	$(CC) target/client.o -L$(KVSPACE_LIBRARY) -lkvspace -Wl,-rpath,$(KVSPACE_LIBRARY) -o target/test-memory
