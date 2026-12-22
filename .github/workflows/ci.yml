@@ -19,3 +19,28 @@ jobs:
       - run: make check
       - run: make test
       - run: make build
+      - name: Package the Linux shared library
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          version="v$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$version"; fi
+          package="kvspace-durable-abi-$version-linux-x86_64"
+          mkdir -p "$package/lib"
+          cp -R include "$package/"
+          cp target/release/libkvspace_durable.so "$package/lib/"
+          printf '{"abi":"%s"}\n' "$version" > "$package/abi-manifest.json"
+          nm -D --defined-only "$package/lib/libkvspace_durable.so" | awk '{print $NF}' | sort > target/public-symbols
+          sort target/symbols | diff -u - target/public-symbols
+          cc -I"$package/include" target/kvspace/tests/test_export_surface.c -L"$package/lib" -lkvspace_durable -o target/check-package
+          LD_LIBRARY_PATH="$PWD/$package/lib" target/check-package
+          tar -czf "$package.tar.gz" "$package"
+          sha256sum "$package.tar.gz" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: linux-x86_64
+          path: |
+            kvspace-durable-abi-*.tar.gz
+            SHA256SUMS
+          if-no-files-found: error

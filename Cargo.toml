@@ -1,6 +1,6 @@
 [package]
 name = "kvspace-durable"
-version = "0.2.0"
+version = "0.3.33"
 edition = "2021"
 license = "MIT"
 description = "S3 persistence for KVSpace"
