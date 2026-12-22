@@ -672,10 +672,13 @@ name = "kvspace-durable"
 version = "0.3.34"
 dependencies = [
  "errno",
+ "http",
  "kvspace",
  "libc",
  "object_store",
+ "quick-xml",
  "ring",
+ "serde",
  "tempfile",
  "thiserror",
  "tokio",

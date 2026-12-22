@@ -29,10 +29,22 @@ try:
     writes = []
     reads = []
     ranges = []
+    transfers = []
+    aborted = []
     application = server._server.app
     def trace(request, respond):
         path = request["PATH_INFO"]
         method = request["REQUEST_METHOD"]
+        if path == "/kvspace-tests/multipart/@uint32:3":
+            transfers.append((method,request.get("HTTP_RANGE"),request.get("HTTP_X_AMZ_COPY_SOURCE_RANGE"),
+                              int(request.get("CONTENT_LENGTH") or 0),request.get("HTTP_IF_MATCH"),
+                              request.get("HTTP_X_AMZ_COPY_SOURCE_IF_MATCH")))
+        if path.startswith("/kvspace-tests/abort/") and "uploadId=" in request["QUERY_STRING"]:
+            if method == "POST" and request.get("HTTP_IF_MATCH"):
+                respond("412 Precondition Failed", [("Content-Type","application/xml")])
+                return [b"<Error><Code>PreconditionFailed</Code></Error>"]
+            if method == "DELETE":
+                aborted.append(path)
         if path.startswith("/kvspace-tests/ranges/"):
             ranges.append((method,path.split("/ranges/")[1]))
         if path.startswith("/kvspace-tests/changes/") and method == "GET":
@@ -64,6 +76,18 @@ try:
                            ("PUT",leaf_path),("GET",""),("GET","dir/"),("GET",leaf_path)], ranges
     assert keys("subtrees/") == {"subtrees/"+suffix for suffix in
         ("","target","target/","target/b/","target/b/c","target/b/d","keep/","keep/me")}
+    assert aborted == ["/kvspace-tests/abort/x"]
+    assert not client.list_multipart_uploads(Bucket="kvspace-tests").get("Uploads")
+    print("S3 range requests",transfers)
+    assert [(method,interval,copy) for method,interval,copy,*_ in transfers] == [
+        ("PUT",None,None),("GET","bytes=0-15",None),("GET","bytes=59-66",None),
+        ("GET","bytes=5242880-10485759",None),("POST",None,None),
+        ("PUT",None,"bytes=0-5242879"),("PUT",None,None),
+        ("PUT",None,"bytes=10485760-15728659"),("POST",None,None),
+        ("GET","bytes=5242896-5242903",None),("GET",None,None)]
+    assert transfers[6][3] == 5*1024*1024
+    tag = transfers[2][4]
+    assert tag and tag == transfers[3][4] == transfers[5][5] == transfers[7][5] == transfers[8][4]
     print("S3 reads", reads)
     assert reads == ["","","dir/","dir/a","","dir/","dir/a"]
     print("S3 writes", writes)

@@ -9,6 +9,9 @@ description = "S3 persistence for KVSpace"
 c-api = ["dep:errno", "dep:libc"]
 
 [dependencies]
+http = "1"
+quick-xml = { version = "0.38", features = ["serialize"] }
+serde = { version = "1", features = ["derive"] }
 errno = { version = "0.3", optional = true }
 libc = { version = "0.2", optional = true }
 kvspace = { git = "https://github.com/array2d/kvspace.git", rev = "fe5441d28a690252307bbe9c55166773ceb58679" }
