@@ -5,12 +5,31 @@ permissions:
 jobs:
   storage:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        include:
+          - os: ubuntu-latest
+            image: ubuntu:20.04
+          - os: macos-15-intel
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
+      - name: Prepare Ubuntu 20.04
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31"
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl git jq pkg-config unzip xz-utils zstd
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy,rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
         with:
@@ -30,6 +49,9 @@ jobs:
           cp -R include "$package/"
           cp target/release/libkvspace_durable.so "$package/lib/"
           printf '{"abi":"%s"}\n' "$version" > "$package/abi-manifest.json"
+          required=$(readelf --version-info "$package/lib/libkvspace_durable.so" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          echo "Highest glibc requirement: $required"
+          test "$(printf '%s\n' "$required" GLIBC_2.31 | sort -V | tail -1)" = GLIBC_2.31
           nm -D --defined-only "$package/lib/libkvspace_durable.so" | awk '{print $NF}' | sort > target/public-symbols
           sort target/symbols | diff -u - target/public-symbols
           cc -I"$package/include" target/kvspace/tests/test_export_surface.c -L"$package/lib" -lkvspace_durable -o target/check-package
