@@ -1,48 +1,61 @@
 # kvspace-durable
 
-KVSpace v0.3.40 owns the in-memory tree, typed paths, anchors and value allocation. Each key has its own S3 object. Each directory stores its immediate child names. Opening a space reconstructs a private shared-memory tree from the root index. A missing root starts an empty tree. Create the bucket before opening the store.
+Each S3 object holds one XValue. Opening a space issues one GET for the root
+index. Its immediate names populate a private KVSpace v0.3.40 cache. A missing
+root starts an empty space. Create the bucket before connecting.
 
 ## C interface
 
-The three headers under `include/kvspace` are byte-for-byte copies of the pinned
-KVSpace headers. The build compares them with upstream and links the upstream
-tree, allocator, path conversion and XValue implementation into the shared
-library. Compile the caller once. Link it against either `-lkvspace_durable`
-for S3 or `-lkvspace` for shared memory. Select one library per process.
+Include `<kvspace_durable.h>` and link against `-lkvspace_durable`. This
+header includes `<kvspace/kvspace.h>` and adds two body transfer functions.
+The three headers inside `include/kvspace/` stay identical to upstream.
+Select one KVSpace library per process.
+
+`from` is the byte position in the source. `offset` is the byte position in
+the destination. `capacity` describes the caller's buffer. Positions in an
+XValue start at its first body byte and exclude the header and attributes.
+
+| Function | Source at `from` | Destination at `offset` |
+| --- | --- | --- |
+| `kvspaceRead` | XValue body | Caller buffer |
+| `kvspaceWrite` | Caller buffer | XValue body |
+
+Both functions copy exactly `bytes` bytes. Allocate or resize the body with
+`kvspaceRealloc` before writing. Missing values return `KVSPACE_MISSING`.
+A range outside either buffer returns `KVSPACE_INVALID` without a partial
+copy. Pass a valid buffer separate from the KVSpace mapping. The same key
+formats and anchors work on both calls.
 
 ```c
-#include <kvspace/kvspace.h>
-#include <kvspace/kvspace_xvalue.h>
-#include <errno.h>
-#include <string.h>
+#include <kvspace_durable.h>
+#include <stddef.h>
 
 int save_state(void) {
     void *store = kvspaceConnect("s3://example-bucket/project/tree");
     if (!store)
         return -errno;
     const char key[] = "/vthread/@uint64:47/state";
-    uint64_t offset;
+    uint64_t local_offset;
     int status = kvspaceRealloc(store, key, sizeof key - 1, NULL,
-                                KVSPACE_TEXT_STRICT, 5, 0, &offset);
+                                KVSPACE_TEXT_STRICT, 5, 0, &local_offset);
     if (status == KVSPACE_OK)
-        memcpy(kvspaceXvalueInProcessAddress(store) + offset + KVSPACE_XVALUE_HEAD_LEN,
-               "ready", 5);
+        status = kvspaceWrite(store, key, sizeof key - 1, NULL,
+                              KVSPACE_TEXT_STRICT, "--ready", 7, 2, 0, 5);
+    char result[8] = {0};
+    if (status == KVSPACE_OK)
+        status = kvspaceRead(store, key, sizeof key - 1, NULL,
+                             KVSPACE_TEXT_STRICT, result, sizeof result, 0, 1, 5);
     kvspaceClose(store);
     return errno ? -errno : status;
 }
 ```
 
-`kvspaceConnect` blocks until the tree is restored. The returned handle and
-mapped addresses are local to this connection. Each open C connection owns
-a worker thread for S3 operations. All key operations run directly in the
-calling thread. Finish all reads and writes before calling `kvspaceClose`.
-
-The original C API has no explicit commit call. Closing synchronously saves changed nodes, including direct pointer writes.
-A read-only session issues no PUT or DELETE requests.
-The handle is consumed on success or failure. Check `errno` immediately after
-the void close call. Zero signals success, `EAGAIN` signals a conflicting
-commit, and `EIO` signals an I/O failure. Reopen and reconcile after failure.
-Exiting without closing loses uncommitted changes.
+Each connection serializes operations on a worker thread. Offsets and mapped
+addresses from the upstream functions refer only to this connection's local
+cache. Coordinate direct access with all other operations. Finish all use of
+the handle before `kvspaceClose`, which commits synchronously and consumes
+the handle. Check `errno` immediately. Zero means success, `EAGAIN` signals
+a conflict, and `EIO` signals an I/O failure. Reopen and reconcile on error.
 
 ## Rust interface
 
@@ -54,8 +67,11 @@ use kvspace_durable::S3Space;
 async fn example() -> Result<(), Box<dyn std::error::Error>> {
     let mut space = S3Space::open("s3://example-bucket/project/tree").await?;
     let key = "/vthread/@uint64:47/state";
-    space.memory().set(key, b"ready", &[], 0)
-        .map_err(kvspace_durable::Error::Storage)?;
+    space.set(key, b"ready", &[], 0).await?;
+    space.write(key, b"__READ", 2, 0, 4).await?;
+    let mut result = [0; 5];
+    space.read(key, &mut result, 0, 0, 5).await?;
+    assert_eq!(&result, b"READy");
     space.commit().await?;
     Ok(())
 }
@@ -66,13 +82,6 @@ Use the AWS credential provider chain supported by `object_store`, for example
 `AWS_DEFAULT_REGION`. Set `AWS_ENDPOINT` for an S3-compatible service.
 Use HTTPS in production. Credentials stay out of the S3 address.
 The service must implement conditional PUT with If-Match and If-None-Match.
-
-`memory()` exposes the upstream KVSpace binding. Use its typed reads, writes,
-listing, copy and delete operations. Native callers can use the borrowed
-`memory().handle()` with the matching KVSpace C headers. Local peers can connect
-to `memory_address()` while the owner lives. Close these connections before
-dropping the owner. Coordinate readers and writers externally and pause changes
-during a commit.
 
 ## S3 keys and values
 
@@ -107,11 +116,18 @@ retain responsibility for any external resource.
 
 ## Commit behavior
 
-The Rust owner publishes changes on `commit().await`. Dropping it discards
-uncommitted changes. Opening reads the reachable objects by following the
-child lists. Commit scans the local tree and fingerprints records to detect
-direct writes through mapped pointers. Unchanged leaves are read in place.
-Only changed objects are buffered for upload.
+A lookup loads only uncached indexes along the path and the requested
+object. Listing a directory uses its child names without fetching their
+values. Recursive copy and deletion load the affected subtrees. The first
+access to a leaf downloads its complete XValue, even for a small body range.
+The cache retains loaded values until the connection closes.
+
+Rust publishes on `commit().await`. Dropping the owner discards pending
+changes. Commit fingerprints cached records to detect mapped writes and
+skips unloaded members. A read-only session sends no PUT or DELETE requests.
+A partial write uploads the whole changed XValue. Conditional writes use the
+version observed at the object's first load. Opening a space does not freeze
+a snapshot of descendants.
 
 - Replacing an existing 8-byte leaf with no attributes sends one 24-byte PUT.
 - Adding a child writes the child before updating the immediate parent.
@@ -143,8 +159,9 @@ The native build uses the same KVSpace commit as the Rust dependency.
 The C library is `target/release/libkvspace_durable.so` on Linux and
 `target/release/libkvspace_durable.dylib` on macOS. The intermediate Rust
 archive is internal. Use the shared library for C callers.
-The test suite links the same compiled C object against both libraries and
-checks all 21 symbols with the upstream export test.
+The test suite exercises the 21 upstream symbols and the two durable
+transfer functions. Request traces check root-only opening, lazy lookups
+and per-object commits.
 Tests launch an isolated Moto S3 server on loopback with temporary test
 credentials. GitHub Actions runs the same commands on Linux and macOS.
 

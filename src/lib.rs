@@ -1,13 +1,14 @@
 #[cfg(feature = "c-api")]
 mod kvspace {
+    pub(super) use ffi::*;
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/memory.rs"));
 }
 
 #[cfg(feature = "c-api")]
 mod ffi;
 
-pub use kvspace::{attribute, binary_path, path_from_binary, KVSpace};
-use kvspace::{HEAD_LENGTH, KVSPACE_MISSING, KVSPACE_OK};
+pub use kvspace::{attribute, binary_path, path_from_binary};
+use kvspace::{KVSpace, HEAD_LENGTH, KVSPACE_MISSING, KVSPACE_OK};
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
     path::Path,
@@ -42,6 +43,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 extern "C" {
+    #[cfg_attr(feature = "c-api", link_name = "kvspaceMemoryResolveOffset")]
     fn kvspaceResolveOffset(
         handle: *mut c_void,
         key: *const std::ffi::c_char,
@@ -50,6 +52,7 @@ extern "C" {
         format: i32,
         offset: *mut u64,
     ) -> i32;
+    #[cfg_attr(feature = "c-api", link_name = "kvspaceMemoryXvalueInProcessAddress")]
     fn kvspaceXvalueInProcessAddress(handle: *mut c_void) -> *mut u8;
 }
 const KVSPACE_TEXT_STRICT: i32 = 4;
@@ -69,7 +72,8 @@ struct Change {
 
 pub struct S3Space {
     memory: KVSpace,
-    directory: TempDir,
+    _directory: TempDir,
+    unloaded: HashSet<String>,
     client: AmazonS3,
     object: Path,
     stored: HashMap<String, Stored>,
@@ -101,21 +105,14 @@ impl S3Space {
             .map_err(Error::Connect)?;
         let mut space = Self {
             memory,
-            directory,
+            _directory: directory,
+            unloaded: HashSet::new(),
             client,
             object,
             stored: HashMap::new(),
         };
-        space.restore().await?;
+        space.fetch("/").await?;
         Ok(space)
-    }
-
-    pub fn memory(&self) -> &KVSpace {
-        &self.memory
-    }
-
-    pub fn memory_address(&self) -> String {
-        format!("shm://{}/store", self.directory.path().display())
     }
 
     fn location(&self, key: &str) -> Result<Path> {
@@ -131,69 +128,204 @@ impl S3Space {
         })
     }
 
-    async fn restore(&mut self) -> Result<()> {
-        let mut pending = vec![String::from("/")];
-        while let Some(key) = pending.pop() {
-            let response = match self.client.get(&self.location(&key)?).await {
-                Ok(response) => response,
-                Err(object_store::Error::NotFound { .. }) if key == "/" => return Ok(()),
-                Err(error) => return Err(error.into()),
-            };
-            let version = UpdateVersion {
-                e_tag: response.meta.e_tag.clone(),
-                version: response.meta.version.clone(),
-            };
-            let bytes = response.bytes().await?;
-            let (body, attributes, storage) = record(&bytes)?;
-            if key.ends_with('/') {
-                if storage != 0 {
-                    return Err(Error::InvalidNode);
-                }
-                let mut members = body;
-                let binding = take(&mut members, 1)?[0];
-                let length = number(&mut members)?;
-                let value = take(&mut members, length as usize)?;
-                if binding != 0 {
-                    self.memory
-                        .set(&key, value, attributes, binding - 1)
-                        .map_err(Error::Storage)?;
-                } else if !value.is_empty()
-                    || !attributes.is_empty()
-                    || (key != "/" && members.is_empty())
-                {
-                    return Err(Error::InvalidNode);
-                }
-                let start = pending.len();
-                while !members.is_empty() {
-                    let end = members
-                        .iter()
-                        .position(|byte| *byte == 0)
-                        .ok_or(Error::InvalidNode)?;
-                    let name = std::str::from_utf8(&take(&mut members, end + 1)?[..end])
-                        .map_err(|_| Error::InvalidNode)?;
-                    let segment = name.strip_suffix('/').unwrap_or(name);
-                    if segment.is_empty() || segment.contains('/') {
-                        return Err(Error::InvalidNode);
-                    }
-                    let path = format!("{key}{name}");
-                    binary_path(&path).map_err(|_| Error::InvalidNode)?;
-                    pending.push(path);
-                }
-                pending[start..].reverse();
-            } else {
-                self.memory
-                    .set(&key, body, attributes, storage)
-                    .map_err(Error::Storage)?;
-            }
-            let stored = Stored {
-                version,
-                fingerprint: digest(&SHA256, &bytes),
-            };
-            if self.stored.insert(key, stored).is_some() {
+    async fn fetch(&mut self, key: &str) -> Result<()> {
+        let response = match self.client.get(&self.location(key)?).await {
+            Ok(response) => response,
+            Err(object_store::Error::NotFound { .. }) if key == "/" => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let version = UpdateVersion {
+            e_tag: response.meta.e_tag.clone(),
+            version: response.meta.version.clone(),
+        };
+        let bytes = response.bytes().await?;
+        let (body, attributes, storage) = record(&bytes)?;
+        if let Some(stem) = key.strip_suffix('/') {
+            if storage != 0 {
                 return Err(Error::InvalidNode);
             }
+            let mut members = body;
+            let binding = take(&mut members, 1)?[0];
+            let length = number(&mut members)?;
+            let value = take(&mut members, length as usize)?;
+            let mut names = Vec::new();
+            let mut unique = HashSet::new();
+            for name in members.split_inclusive(|byte| *byte == 0) {
+                let name = std::str::from_utf8(name.strip_suffix(&[0]).ok_or(Error::InvalidNode)?)
+                    .map_err(|_| Error::InvalidNode)?;
+                let segment = name.strip_suffix('/').unwrap_or(name);
+                if segment.is_empty() || segment.contains('/') || !unique.insert(name) {
+                    return Err(Error::InvalidNode);
+                }
+                let path = format!("{key}{name}");
+                if canonical(&path)? != path {
+                    return Err(Error::InvalidNode);
+                }
+                names.push(path);
+            }
+            let implicit = binding == 0;
+            if implicit
+                && (!attributes.is_empty() || !value.is_empty() || (key != "/" && names.is_empty()))
+            {
+                return Err(Error::InvalidNode);
+            }
+            let pin = implicit && key != "/" && self.mapped_value(stem)?.is_none();
+            if pin {
+                self.memory.set(stem, &[], &[], 0).map_err(Error::Storage)?;
+            }
+            if !implicit {
+                self.memory
+                    .set(key, value, attributes, binding - 1)
+                    .map_err(Error::Storage)?;
+            } else if key != "/" {
+                self.memory.delete(key).map_err(Error::Storage)?;
+            }
+            for path in names {
+                self.memory
+                    .set(&path, &[], &[], 0)
+                    .map_err(Error::Storage)?;
+                self.unloaded.insert(path);
+            }
+            if pin {
+                self.memory.delete(stem).map_err(Error::Storage)?;
+            }
+        } else {
+            self.memory
+                .set(key, body, attributes, storage)
+                .map_err(Error::Storage)?;
+        }
+        self.stored.insert(
+            key.to_owned(),
+            Stored {
+                version,
+                fingerprint: digest(&SHA256, &bytes),
+            },
+        );
+        self.unloaded.remove(key);
+        Ok(())
+    }
+
+    async fn load(&mut self, key: &str) -> Result<()> {
+        for (index, _) in key.match_indices('/').skip(1) {
+            let directory = &key[..=index];
+            if self.unloaded.contains(directory) {
+                self.fetch(directory).await?;
+            }
+        }
+        if self.unloaded.contains(key) {
+            self.fetch(key).await?;
         }
         Ok(())
+    }
+
+    async fn prepare(&mut self, key: &str, tree: bool) -> Result<String> {
+        let key = canonical(key)?;
+        self.load(&key).await?;
+        if tree {
+            let stem = key.trim_end_matches('/');
+            if !stem.is_empty() {
+                self.load(stem).await?;
+            }
+            let mut pending = vec![format!("{stem}/")];
+            while let Some(path) = pending.pop() {
+                self.load(&path).await?;
+                if path.ends_with('/') {
+                    for name in self.memory.list(&path).map_err(Error::Storage)? {
+                        pending.push(format!("{path}{name}"));
+                    }
+                }
+            }
+        }
+        Ok(key)
+    }
+
+    pub async fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        let key = self.prepare(key, false).await?;
+        self.memory.get(&key).map_err(Error::Storage)
+    }
+
+    pub async fn set(
+        &mut self,
+        key: &str,
+        body: &[u8],
+        attributes: &[u8],
+        storage: u8,
+    ) -> Result<()> {
+        let key = self.prepare(key, false).await?;
+        self.memory
+            .set(&key, body, attributes, storage)
+            .map_err(Error::Storage)
+    }
+
+    pub async fn read(
+        &mut self,
+        key: &str,
+        destination: &mut [u8],
+        from: usize,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        let target = span(destination.len(), offset, bytes)?;
+        destination[target].copy_from_slice(self.read_slice(key, from, bytes).await?);
+        Ok(())
+    }
+
+    async fn read_slice(&mut self, key: &str, from: usize, bytes: usize) -> Result<&[u8]> {
+        let key = self.prepare(key, false).await?;
+        let wire = self
+            .mapped_value(&key)?
+            .ok_or(Error::Storage(KVSPACE_MISSING))?;
+        let length = lengths(&wire[..HEAD_LENGTH])?.0;
+        Ok(&wire[HEAD_LENGTH..][span(length, from, bytes)?])
+    }
+
+    pub async fn write(
+        &mut self,
+        key: &str,
+        source: &[u8],
+        from: usize,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        let data = &source[span(source.len(), from, bytes)?];
+        let key = self.prepare(key, false).await?;
+        self.memory
+            .write_body(&key, offset, data)
+            .map_err(Error::Storage)
+    }
+
+    pub async fn list(&mut self, key: &str) -> Result<Vec<String>> {
+        let key = self.prepare(key, false).await?;
+        self.memory.list(&key).map_err(Error::Storage)
+    }
+
+    pub async fn delete(&mut self, key: &str) -> Result<()> {
+        let key = self.prepare(key, false).await?;
+        self.memory.delete(&key).map_err(Error::Storage)
+    }
+
+    pub async fn make_index(&mut self, key: &str) -> Result<()> {
+        let key = self.prepare(key, false).await?;
+        self.memory.make_index(&key).map_err(Error::Storage)
+    }
+
+    pub async fn delete_tree(&mut self, key: &str) -> Result<()> {
+        let key = self.prepare(key, true).await?;
+        self.memory.delete_tree(&key).map_err(Error::Storage)
+    }
+
+    pub async fn copy(&mut self, source: &str, target: &str) -> Result<()> {
+        let source = self.prepare(source, false).await?;
+        let target = self.prepare(target, false).await?;
+        self.memory.copy(&source, &target).map_err(Error::Storage)
+    }
+
+    pub async fn copy_tree(&mut self, source: &str, target: &str) -> Result<()> {
+        let source = self.prepare(source, true).await?;
+        let target = self.prepare(target, true).await?;
+        self.memory
+            .copy_tree(&source, &target)
+            .map_err(Error::Storage)
     }
 
     fn mapped_value(&self, key: &str) -> Result<Option<&[u8]>> {
@@ -227,6 +359,9 @@ impl S3Space {
         let mut removed: HashSet<&str> = self.stored.keys().map(String::as_str).collect();
         let mut changes = Vec::new();
         while let Some((key, owner_length)) = pending.pop() {
+            if self.unloaded.contains(&key) {
+                continue;
+            }
             removed.remove(key.as_str());
             let value = self.mapped_value(&key)?;
             let bytes = if key.ends_with('/') {
@@ -349,6 +484,21 @@ impl S3Space {
         self.stored.extend(written);
         Ok(())
     }
+}
+
+fn canonical(key: &str) -> Result<String> {
+    if key == "/" {
+        return Ok(key.to_owned());
+    }
+    let bytes = binary_path(key).map_err(|_| Error::InvalidNode)?;
+    Ok(path_from_binary(&bytes))
+}
+
+fn span(length: usize, start: usize, bytes: usize) -> Result<std::ops::Range<usize>> {
+    if start > length || bytes > length - start {
+        return Err(Error::Storage(-22));
+    }
+    Ok(start..start + bytes)
 }
 
 fn take<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8]> {

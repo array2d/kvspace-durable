@@ -27,10 +27,16 @@ server = ThreadedMotoServer(ip_address="127.0.0.1", port=0)
 server.start()
 try:
     writes = []
+    reads = []
+    ranges = []
     application = server._server.app
     def trace(request, respond):
         path = request["PATH_INFO"]
         method = request["REQUEST_METHOD"]
+        if path.startswith("/kvspace-tests/ranges/"):
+            ranges.append((method,path.split("/ranges/")[1]))
+        if path.startswith("/kvspace-tests/changes/") and method == "GET":
+            reads.append(path.split("/changes/")[1])
         if path.startswith("/kvspace-tests/changes") and method in ("PUT","DELETE"):
             writes.append((method, path, int(request.get("CONTENT_LENGTH") or 0)))
         return application(request, respond)
@@ -53,6 +59,13 @@ try:
     assert keys("pruning/") == {"pruning/"}
     assert keys("native/") == {"native/", "native/a/", "native/a/@int8:-1"}
     assert keys("changes/") == {"changes/", "changes/dir/", "changes/dir/a", "changes/dir/b"}
+    leaf_path = "dir/@uint32:3"
+    assert ranges[-8:] == [("GET",""),("GET",""),("GET","dir/"),("GET",leaf_path),
+                           ("PUT",leaf_path),("GET",""),("GET","dir/"),("GET",leaf_path)], ranges
+    assert keys("subtrees/") == {"subtrees/"+suffix for suffix in
+        ("","target","target/","target/b/","target/b/c","target/b/d","keep/","keep/me")}
+    print("S3 reads", reads)
+    assert reads == ["","","dir/","dir/a","","dir/","dir/a"]
     print("S3 writes", writes)
     leaf, sibling, directory, root = writes[:4]
     created = writes[5]
@@ -74,28 +87,31 @@ library := $(output)/libkvspace_durable.dylib
 shared_flags := -dynamiclib -Wl,-install_name,@rpath/libkvspace_durable.dylib -Wl,-exported_symbols_list,target/exports -framework Security -framework CoreFoundation -framework SystemConfiguration
 else
 library := $(output)/libkvspace_durable.so
-entry_points := -Wl,-u,kvspaceConnect,-u,kvspaceClose
+entry_points = $(foreach operation,$(operations) Read Write,-Wl,-u,kvspace$(operation))
 shared_flags := -shared -Wl,-z,defs,--version-script=target/exports -ldl -lpthread -lm
 endif
 
 .PHONY: shared
-target/memory.rs: $(native_source)/bindings/rust/src/lib.rs
-	sed -e 's/kvspaceConnect/kvspaceMemoryConnect/g' -e 's/kvspaceClose/kvspaceMemoryClose/g' $(native_source)/bindings/rust/src/lib.rs > $@
+operations := Connect Close ResolveOffset AnchorOf Realloc Free MakeIndex DeleteTree Copy CopyTree List ListLength ListMembers XvalueInProcessAddress
+rename := $(foreach operation,$(operations),-Dkvspace$(operation)=kvspaceMemory$(operation))
+target/memory.rs: $(native_source)/bindings/rust/src/lib.rs Makefile
+	sed -e 's/^struct Listing/pub(crate) struct Listing/' $(foreach operation,$(operations),-e 's/kvspace$(operation)/kvspaceMemory$(operation)/g') $(native_source)/bindings/rust/src/lib.rs > $@
 
 shared: target/memory.rs
 	diff -r include/kvspace $(native_source)/include/kvspace
 	cargo rustc --locked --release --features c-api --lib --crate-type staticlib
 	awk '/\(const void \*\)&kvspace/{gsub(/.*&|,/, ""); print}' $(native_source)/tests/test_export_surface.c > target/symbols
+	printf "%s\n" kvspaceRead kvspaceWrite >> target/symbols
 ifeq ($(shell uname),Darwin)
 	sed 's/^/_/' target/symbols > target/exports
 else
 	(echo '{ global:'; sed 's/$$/;/' target/symbols; echo 'local: *; };') > target/exports
 endif
-	$(CC) -std=gnu11 -O3 -fPIC -fvisibility=hidden -D_GNU_SOURCE -DkvspaceConnect=kvspaceMemoryConnect -DkvspaceClose=kvspaceMemoryClose -Iinclude -I$(native_source)/build/dependencies/include $(native_source)/src/*.c $(entry_points) $(output)/libkvspace_durable.a $(shared_flags) -o $(library)
+	$(CC) -std=gnu11 -O3 -fPIC -fvisibility=hidden -D_GNU_SOURCE $(rename) -Iinclude -I$(native_source)/build/dependencies/include $(native_source)/src/*.c $(entry_points) $(output)/libkvspace_durable.a $(shared_flags) -o $(library)
 
 define c_client
 #include <kvspace/const.h>
-#include <kvspace/kvspace.h>
+#include <kvspace_durable.h>
 #include <kvspace/kvspace_xvalue.h>
 #include <assert.h>
 #include <string.h>
@@ -122,13 +138,28 @@ int main(int count, char **arguments) {
     const char signed_key[] = "/a/@int8:-1";
     assert(!kvspaceKeyEncode(signed_key, sizeof signed_key - 1, NULL, KVSPACE_TEXT_STRICT, binary, sizeof binary, &length));
     assert(!kvspaceRealloc(store, binary, length, NULL, KVSPACE_KEY_BINARY, 8, 0, &offset));
-    memcpy(kvspaceXvalueInProcessAddress(store) + offset + KVSPACE_XVALUE_HEAD_LEN, "newbytes", 8);
+#ifdef DURABLE
+    assert(!kvspaceWrite(store, binary, length, NULL, KVSPACE_KEY_BINARY, "xxnewbytes", 10, 2, 0, 8));
+    assert(!kvspaceWrite(store, "@int8:-1", 8, &anchor, KVSPACE_TEXT_STRICT, "abBY", 4, 2, 3, 2));
+    assert(kvspaceWrite(store, binary, length, NULL, KVSPACE_KEY_BINARY, "bad", 3, 0, 7, 2) == KVSPACE_INVALID);
+    assert(kvspaceWrite(store, binary, length, NULL, KVSPACE_KEY_BINARY, "bad", 3, UINT64_MAX, 0, 1) == KVSPACE_INVALID);
+#else
+    memcpy(kvspaceXvalueInProcessAddress(store) + offset + KVSPACE_XVALUE_HEAD_LEN, "newBYtes", 8);
+#endif
     kvspaceClose(store);
     assert(!remote || !errno);
     store = kvspaceConnect(address);
     assert(store);
+#ifdef DURABLE
+    char destination[8] = ".......";
+    assert(!kvspaceRead(store, signed_key, sizeof signed_key - 1, NULL, KVSPACE_TEXT_STRICT, destination, 8, 2, 1, 4));
+    assert(!strcmp(destination, ".wBYt.."));
+    assert(kvspaceRead(store, binary, length, NULL, KVSPACE_KEY_BINARY, destination, 8, 0, UINT64_MAX, 1) == KVSPACE_INVALID);
+    assert(kvspaceRead(store, binary, length, NULL, KVSPACE_KEY_BINARY, destination, 8, 7, 0, 2) == KVSPACE_INVALID);
+    assert(!strcmp(destination, ".wBYt.."));
+#endif
     assert(!kvspaceResolveOffset(store, signed_key, sizeof signed_key - 1, NULL, KVSPACE_TEXT_STRICT, &offset));
-    assert(!memcmp(kvspaceXvalueInProcessAddress(store) + offset + KVSPACE_XVALUE_HEAD_LEN, "newbytes", 8));
+    assert(!memcmp(kvspaceXvalueInProcessAddress(store) + offset + KVSPACE_XVALUE_HEAD_LEN, "newBYtes", 8));
     assert(!kvspaceKeyEncode("/a/@uint32:3", 12, NULL, KVSPACE_TEXT_STRICT, binary, sizeof binary, &length));
     assert(!kvspaceResolveOffset(store, binary, length, NULL, KVSPACE_KEY_BINARY, &offset));
     wire = kvspaceXvalueInProcessAddress(store) + offset;
@@ -138,6 +169,7 @@ int main(int count, char **arguments) {
     assert(!kvspaceListMembers(store, "/a/", 3, NULL, KVSPACE_TEXT_STRICT, &listing));
     assert(listing.count == 2);
     void *stale = remote ? kvspaceConnect(address) : NULL;
+    if (stale) assert(!kvspaceListMembers(stale, "/a/", 3, NULL, KVSPACE_TEXT_STRICT, &listing));
     assert(!kvspaceFree(store, binary, length, NULL, KVSPACE_KEY_BINARY));
     kvspaceClose(store);
     if (remote) {
@@ -159,6 +191,7 @@ export c_client
 test-c: shared
 	$(CC) -std=c11 -Iinclude $(native_source)/tests/test_export_surface.c -L$(output) -lkvspace_durable -Wl,-rpath,$(abspath $(output)) -o target/export-surface
 	target/export-surface
-	printf '%s\n' "$$c_client" | $(CC) -std=c11 -Wall -Wextra -Werror -Iinclude -x c -c - -o target/client.o
+	printf '%s\n' "$$c_client" | $(CC) -DDURABLE -std=c11 -Wall -Wextra -Werror -Iinclude -x c -c - -o target/client.o
 	$(CC) target/client.o -L$(output) -lkvspace_durable -Wl,-rpath,$(abspath $(output)) -o target/test-s3
+	printf '%s\n' "$$c_client" | $(CC) -std=c11 -Wall -Wextra -Werror -Iinclude -x c -c - -o target/client.o
 	$(CC) target/client.o -L$(KVSPACE_LIBRARY) -lkvspace -Wl,-rpath,$(KVSPACE_LIBRARY) -o target/test-memory
