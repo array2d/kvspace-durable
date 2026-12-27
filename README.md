@@ -1,7 +1,7 @@
 # kvspace-durable
 
 Each S3 object holds one XValue. Opening a space issues one GET for the root
-index. Its immediate names populate a private KVSpace v0.3.40 cache. A missing
+index. Its immediate names populate a private KVSpace v0.3.45 cache. A missing
 root starts an empty space. Create the bucket before connecting.
 
 ## C interface
@@ -116,6 +116,13 @@ directory's attributes. Its body contains, in order,
 Implicit directories are routing nodes and have no user value. Explicit empty
 directories survive reopening. A handle is stored as opaque bytes. Callers
 retain responsibility for any external resource.
+
+Directory paths must end in `/`. With `KVSPACE=s3://bucket/prefix`,
+`kvspace rmdir /data/` removes an empty directory and `kvspace rmtree /data/`
+removes its entire subtree. Both preserve `/data`. Copying `/data/` to `/out/`
+leaves the ordinary objects `/data` and `/out` untouched. A missing source
+leaves the destination unchanged. Clearing `/` removes all descendants and
+preserves the root value.
 
 ## Commit behavior
 

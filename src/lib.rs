@@ -327,29 +327,43 @@ impl S3Space {
         Ok(())
     }
 
-    async fn prepare(&mut self, key: &str, tree: bool) -> Result<String> {
+    async fn prepare(&mut self, key: &str) -> Result<String> {
         let key = canonical(key)?;
         self.load(&key).await?;
-        if tree {
-            let stem = key.trim_end_matches('/');
-            if !stem.is_empty() {
-                self.load(stem).await?;
-            }
-            let mut pending = vec![format!("{stem}/")];
-            while let Some(path) = pending.pop() {
-                self.load(&path).await?;
-                if path.ends_with('/') {
-                    for name in self.memory.list(&path).map_err(Error::Storage)? {
-                        pending.push(format!("{path}{name}"));
-                    }
-                }
-            }
-        }
         Ok(key)
     }
 
+    async fn prepare_release(&mut self, key: &str) -> Result<String> {
+        if key == "/" {
+            return self.prepare_tree(key).await;
+        }
+        self.prepare(key).await
+    }
+
+    async fn prepare_tree(&mut self, key: &str) -> Result<String> {
+        let key = directory_key(key)?;
+        self.load_tree(&key).await?;
+        Ok(key)
+    }
+
+    async fn load_tree(&mut self, key: &str) -> Result<()> {
+        self.load_indexes(key).await?;
+        let mut pending = vec![key.to_owned()];
+        while let Some(path) = pending.pop() {
+            if self.unloaded.contains(&path) {
+                self.fetch(&path).await?;
+            }
+            if path.ends_with('/') {
+                for name in self.memory.list(&path).map_err(Error::Storage)? {
+                    pending.push(format!("{path}{name}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
-        let key = self.prepare(key, false).await?;
+        let key = self.prepare(key).await?;
         self.memory.get(&key).map_err(Error::Storage)
     }
 
@@ -360,7 +374,7 @@ impl S3Space {
         attributes: &[u8],
         storage: u8,
     ) -> Result<()> {
-        let key = self.prepare(key, false).await?;
+        let key = self.prepare(key).await?;
         self.memory
             .set(&key, body, attributes, storage)
             .map_err(Error::Storage)
@@ -536,34 +550,36 @@ impl S3Space {
     }
 
     pub async fn list(&mut self, key: &str) -> Result<Vec<String>> {
-        let key = self.prepare(key, false).await?;
+        let key = self.prepare(key).await?;
         self.memory.list(&key).map_err(Error::Storage)
     }
 
     pub async fn delete(&mut self, key: &str) -> Result<()> {
-        let key = self.prepare(key, false).await?;
+        let key = self.prepare_release(key).await?;
         self.memory.delete(&key).map_err(Error::Storage)
     }
 
     pub async fn make_index(&mut self, key: &str) -> Result<()> {
-        let key = self.prepare(key, false).await?;
+        let key = self.prepare(key).await?;
         self.memory.make_index(&key).map_err(Error::Storage)
     }
 
     pub async fn delete_tree(&mut self, key: &str) -> Result<()> {
-        let key = self.prepare(key, true).await?;
+        let key = self.prepare_tree(key).await?;
         self.memory.delete_tree(&key).map_err(Error::Storage)
     }
 
     pub async fn copy(&mut self, source: &str, target: &str) -> Result<()> {
-        let source = self.prepare(source, false).await?;
-        let target = self.prepare(target, false).await?;
+        let source = self.prepare(source).await?;
+        let target = self.prepare(target).await?;
         self.memory.copy(&source, &target).map_err(Error::Storage)
     }
 
     pub async fn copy_tree(&mut self, source: &str, target: &str) -> Result<()> {
-        let source = self.prepare(source, true).await?;
-        let target = self.prepare(target, true).await?;
+        let source = directory_key(source)?;
+        let target = directory_key(target)?;
+        self.load_tree(&source).await?;
+        self.load_tree(&target).await?;
         self.memory
             .copy_tree(&source, &target)
             .map_err(Error::Storage)
@@ -607,7 +623,11 @@ impl S3Space {
             let value = self.mapped_value(&key)?;
             let bytes = if key.ends_with('/') {
                 let names = self.memory.list(&key).map_err(Error::Storage)?;
-                if key == "/" && names.is_empty() && value.is_none() && self.stored.is_empty() {
+                if key == "/"
+                    && self.stored.is_empty()
+                    && names.is_empty()
+                    && value == Some(&[0; HEAD_LENGTH][..])
+                {
                     continue;
                 }
                 let mut index = vec![0; HEAD_LENGTH];
@@ -886,10 +906,14 @@ impl S3Space {
     }
 }
 
-fn canonical(key: &str) -> Result<String> {
-    if key == "/" {
-        return Ok(key.to_owned());
+fn directory_key(key: &str) -> Result<String> {
+    if !key.ends_with('/') {
+        return Err(Error::Storage(-22));
     }
+    canonical(key)
+}
+
+fn canonical(key: &str) -> Result<String> {
     let bytes = binary_path(key).map_err(|_| Error::InvalidNode)?;
     Ok(path_from_binary(&bytes))
 }
