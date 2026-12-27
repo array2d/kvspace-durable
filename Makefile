@@ -5,7 +5,7 @@ export RUSTFLAGS := -L native=$(KVSPACE_LIBRARY) -C link-arg=-Wl,-rpath,$(KVSPAC
 
 native:
 	git init -q target/kvspace
-	git -C target/kvspace fetch --depth=1 https://github.com/array2d/kvspace.git fe5441d28a690252307bbe9c55166773ceb58679
+	git -C target/kvspace fetch --depth=1 https://github.com/array2d/kvspace.git e90593a6c72bc078eec96d5b7744fb0f141025ed
 	git -C target/kvspace checkout --detach FETCH_HEAD
 	cd target/kvspace && ./ci/deps.sh
 	cmake -S target/kvspace -B target/kvspace/build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release -DCARGO_EXECUTABLE=OFF
@@ -31,10 +31,13 @@ try:
     ranges = []
     transfers = []
     aborted = []
+    sibling_reads = []
     application = server._server.app
     def trace(request, respond):
         path = request["PATH_INFO"]
         method = request["REQUEST_METHOD"]
+        if method == "GET" and path in ("/kvspace-tests/subtrees/a", "/kvspace-tests/subtrees/target"):
+            sibling_reads.append(path)
         if path == "/kvspace-tests/multipart/@uint32:3":
             transfers.append((method,request.get("HTTP_RANGE"),request.get("HTTP_X_AMZ_COPY_SOURCE_RANGE"),
                               int(request.get("CONTENT_LENGTH") or 0),request.get("HTTP_IF_MATCH"),
@@ -75,7 +78,9 @@ try:
     assert ranges[-8:] == [("GET",""),("GET",""),("GET","dir/"),("GET",leaf_path),
                            ("PUT",leaf_path),("GET",""),("GET","dir/"),("GET",leaf_path)], ranges
     assert keys("subtrees/") == {"subtrees/"+suffix for suffix in
-        ("","target","target/","target/b/","target/b/c","target/b/d","keep/","keep/me")}
+        ("","a","target","target/","target/b","target/b/","target/b/c","target/b/d","keep/","keep/me")}
+    assert sibling_reads == ["/kvspace-tests/subtrees/target", "/kvspace-tests/subtrees/a"], sibling_reads
+    assert keys("directory-removal/") == {"directory-removal/"}
     assert aborted == ["/kvspace-tests/abort/x"]
     assert not client.list_multipart_uploads(Bucket="kvspace-tests").get("Uploads")
     print("S3 range requests",transfers)
@@ -154,6 +159,14 @@ int main(int count, char **arguments) {
     assert(!kvspaceAnchorOf(store, "/a/", 3, NULL, KVSPACE_TEXT_STRICT, &anchor));
     uint64_t offset;
     assert(!kvspaceRealloc(store, "@uint32:3", 9, &anchor, KVSPACE_TEXT_STRICT, 4, 4, &offset));
+    assert(kvspaceDeleteTree(store, "@uint32:3", 9, &anchor, KVSPACE_TEXT_STRICT) == KVSPACE_INVALID);
+    assert(!kvspaceMakeIndex(store, "@uint32:3/", 10, &anchor, KVSPACE_TEXT_STRICT));
+    kvspace_anchor_t directory;
+    assert(!kvspaceAnchorOf(store, "@uint32:3/", 10, &anchor, KVSPACE_TEXT_STRICT, &directory));
+    assert(!kvspaceDeleteTree(store, NULL, 0, &directory, KVSPACE_KEY_SEGMENTS));
+    uint64_t sibling;
+    assert(!kvspaceResolveOffset(store, "@uint32:3", 9, &anchor, KVSPACE_TEXT_STRICT, &sibling));
+    assert(offset == sibling);
     uint8_t *wire = kvspaceXvalueInProcessAddress(store) + offset;
     assert(!kvspaceXvalueHeadSetStorage((kvspaceXvalueHead *)wire, KVSPACE_STORAGE_DEVICE_MEMORY));
     memcpy(wire + KVSPACE_XVALUE_HEAD_LEN, "data\001\001\000X", 8);

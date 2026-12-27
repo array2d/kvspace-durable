@@ -262,7 +262,7 @@ unsafe extern "C" fn kvspaceAnchorOf(
 }
 
 macro_rules! forward {
-    ($name:ident, $native:ident, $tree:expr $(, $arg:ident: $kind:ty)*) => {
+    ($name:ident, $native:ident, $prepare:ident $(, $arg:ident: $kind:ty)*) => {
         #[no_mangle]
         unsafe extern "C" fn $name(
             handle: *mut Connection,
@@ -276,7 +276,7 @@ macro_rules! forward {
             $(let $arg = $arg as usize;)*
             run(handle, move |session| {
                 let path = key.path(session)?;
-                let path = session.runtime.block_on(session.space.prepare(&path, $tree))?;
+                let path = session.runtime.block_on(session.space.$prepare(&path))?;
                 Ok($native(
                     session.space.memory.handle(),
                     path.as_ptr().cast(),
@@ -289,15 +289,15 @@ macro_rules! forward {
         }
     };
 }
-forward!(kvspaceResolveOffset, kvspaceMemoryResolveOffset, false, output: *mut u64);
-forward!(kvspaceRealloc, kvspaceMemoryRealloc, false,
+forward!(kvspaceResolveOffset, kvspaceMemoryResolveOffset, prepare, output: *mut u64);
+forward!(kvspaceRealloc, kvspaceMemoryRealloc, prepare,
     body: u64, attributes: u64, output: *mut u64);
-forward!(kvspaceMakeIndex, kvspaceMemoryMakeIndex, false);
-forward!(kvspaceFree, kvspaceMemoryFree, false);
-forward!(kvspaceDeleteTree, kvspaceMemoryDeleteTree, true);
-forward!(kvspaceListMembers, kvspaceMemoryListMembers, false, listing: *mut Listing);
-forward!(kvspaceListLength, kvspaceMemoryListLength, false, count: *mut i64, maximum: *mut u64);
-forward!(kvspaceList, kvspaceMemoryList, false,
+forward!(kvspaceMakeIndex, kvspaceMemoryMakeIndex, prepare);
+forward!(kvspaceFree, kvspaceMemoryFree, prepare_release);
+forward!(kvspaceDeleteTree, kvspaceMemoryDeleteTree, prepare_tree);
+forward!(kvspaceListMembers, kvspaceMemoryListMembers, prepare, listing: *mut Listing);
+forward!(kvspaceListLength, kvspaceMemoryListLength, prepare, count: *mut i64, maximum: *mut u64);
+forward!(kvspaceList, kvspaceMemoryList, prepare,
     names: *mut u8, capacity: u64, used: *mut u64, count: *mut u64, generation: *mut u64);
 
 macro_rules! copy {

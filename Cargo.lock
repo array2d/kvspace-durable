@@ -665,11 +665,11 @@ dependencies = [
 [[package]]
 name = "kvspace"
 version = "0.1.0"
-source = "git+https://github.com/array2d/kvspace.git?rev=fe5441d28a690252307bbe9c55166773ceb58679#fe5441d28a690252307bbe9c55166773ceb58679"
+source = "git+https://github.com/array2d/kvspace.git?rev=e90593a6c72bc078eec96d5b7744fb0f141025ed#e90593a6c72bc078eec96d5b7744fb0f141025ed"
 
 [[package]]
 name = "kvspace-durable"
-version = "0.3.35"
+version = "0.3.36"
 dependencies = [
  "errno",
  "http",

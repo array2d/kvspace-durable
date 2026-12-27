@@ -240,7 +240,7 @@ async fn removing_last_child_prunes_only_implicit_directories() {
     empty.commit().await.unwrap();
     let mut cleared = S3Space::open(address).await.unwrap();
     assert!(cleared.list("/").await.unwrap().is_empty());
-    assert!(cleared.get("/").await.unwrap().is_none());
+    assert_eq!(cleared.get("/").await.unwrap().unwrap(), [0; 16]);
 }
 
 #[tokio::test]
@@ -314,27 +314,91 @@ async fn subtree_operations_load_only_their_branches() {
     require_local_server();
     let address = "s3://kvspace-tests/subtrees";
     let mut original = S3Space::open(address).await.unwrap();
-    for key in ["/a", "/a/b/c", "/a/b/d", "/target/old", "/keep/me"] {
+    for key in [
+        "/a",
+        "/a/b",
+        "/a/b/c",
+        "/a/b/d",
+        "/target",
+        "/target/old",
+        "/keep/me",
+    ] {
         original.set(key, key.as_bytes(), &[], 0).await.unwrap();
     }
     original.commit().await.unwrap();
     let mut space = S3Space::open(address).await.unwrap();
+    assert!(matches!(
+        space.delete_tree("/a").await,
+        Err(Error::Storage(-22))
+    ));
+    for (source, target) in [("/a", "/target/"), ("/a/", "/target")] {
+        assert!(matches!(
+            space.copy_tree(source, target).await,
+            Err(Error::Storage(-22))
+        ));
+    }
     space.copy_tree("/a/", "/target/").await.unwrap();
     space.delete_tree("/a/").await.unwrap();
+    space.delete_tree("/a/").await.unwrap();
+    for source in ["/a/", "/missing/"] {
+        assert!(matches!(
+            space.copy_tree(source, "/target/").await,
+            Err(Error::Storage(-2))
+        ));
+    }
     space.commit().await.unwrap();
     let mut check = S3Space::open(address).await.unwrap();
     assert_eq!(check.list("/target/b/").await.unwrap(), ["c", "d"]);
-    assert_eq!(&check.get("/target").await.unwrap().unwrap()[16..], b"/a");
+    assert_eq!(
+        &check.get("/target").await.unwrap().unwrap()[16..],
+        b"/target"
+    );
+    assert_eq!(
+        &check.get("/target/b").await.unwrap().unwrap()[16..],
+        b"/a/b"
+    );
     assert_eq!(
         &check.get("/target/b/d").await.unwrap().unwrap()[16..],
         b"/a/b/d"
     );
     assert!(check.get("/target/old").await.unwrap().is_none());
-    assert!(check.get("/a").await.unwrap().is_none());
+    assert_eq!(&check.get("/a").await.unwrap().unwrap()[16..], b"/a");
     assert_eq!(
         check.list("/").await.unwrap(),
-        ["target", "target/", "keep/"]
+        ["a", "target", "target/", "keep/"]
     );
+}
+
+#[tokio::test]
+async fn directory_removal_preserves_the_leaf_and_root_value() {
+    require_local_server();
+    let address = "s3://kvspace-tests/directory-removal";
+    let mut original = S3Space::open(address).await.unwrap();
+    original.set("/", b"root", &[], 0).await.unwrap();
+    original.set("/data/", b"index", &[], 0).await.unwrap();
+    original.set("/data", b"leaf", &[], 0).await.unwrap();
+    original.set("/data/x", b"child", &[], 0).await.unwrap();
+    original.commit().await.unwrap();
+    let mut writer = S3Space::open(address).await.unwrap();
+    assert!(writer.delete("/data/").await.is_err());
+    writer.delete_tree("/data/").await.unwrap();
+    writer.commit().await.unwrap();
+    let mut reopened = S3Space::open(address).await.unwrap();
+    assert_eq!(reopened.list("/").await.unwrap(), ["data"]);
+    reopened.make_index("/data/").await.unwrap();
+    reopened.delete("/data/").await.unwrap();
+    assert_eq!(
+        &reopened.get("/data").await.unwrap().unwrap()[16..],
+        b"leaf"
+    );
+    reopened.set("/next/x", b"child", &[], 0).await.unwrap();
+    reopened.commit().await.unwrap();
+    let mut clear = S3Space::open(address).await.unwrap();
+    clear.delete("/").await.unwrap();
+    clear.commit().await.unwrap();
+    let mut empty = S3Space::open(address).await.unwrap();
+    assert!(empty.list("/").await.unwrap().is_empty());
+    assert_eq!(&empty.get("/").await.unwrap().unwrap()[16..], b"root");
 }
 
 #[tokio::test]
