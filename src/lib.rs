@@ -1,5 +1,5 @@
 #[cfg(feature = "c-api")]
-mod kvspace {
+pub mod kvspace {
     pub(super) use ffi::*;
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/memory.rs"));
 }

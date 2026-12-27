@@ -87,6 +87,92 @@ async fn typed_tree_survives_reopen() {
 }
 
 #[tokio::test]
+async fn array_keys_survive_index_copy_and_reopen() {
+    require_local_server();
+    let address = "s3://kvspace-tests/arrays";
+    let names = [
+        "[0,1]",
+        "%40[2]int32:0,1",
+        "@int32:0",
+        "@[1]int32:0",
+        "@[2]int32:0,1",
+        "@[2]int32:1,0",
+        "@[2]uint32:0,1",
+        "@[1]uint8:47",
+        "@[2]uint8:47,0",
+        "@[2]uint8:0,47",
+        "@[1]float32.e8m23:0x00000000",
+        "@[1]float32.e8m23:0x80000000",
+        "@[1]float32.e8m23:0x7FC00001",
+        "@[1]float32.e8m23:0x7FC00002",
+        "@[12]int64:0,1,2,3,4,5,6,7,8,9,10,11",
+    ];
+    let mut space = S3Space::open(address).await.unwrap();
+    for invalid in [
+        "@[0]int32:",
+        "@[13]uint8:0,1,2,3,4,5,6,7,8,9,10,11,12",
+        "@[2]bool:true,2",
+        "@[2]int32:0",
+        "@[2]int32:0,true",
+        "@[1]string:x",
+    ] {
+        let path = format!("/invalid/{invalid}");
+        assert!(matches!(
+            space.set(&path, b"x", &[], 0).await,
+            Err(Error::InvalidNode)
+        ));
+    }
+    assert!(space.list("/").await.unwrap().is_empty());
+    for (index, name) in names.iter().enumerate() {
+        let path = format!("/.text/{name}");
+        let encoded = kvspace_durable::binary_path(&path).unwrap();
+        assert_eq!(kvspace_durable::path_from_binary(&encoded), path);
+        space.set(&path, &[index as u8], &[], 0).await.unwrap();
+    }
+    let directory = "/.text/@[2]int32:0,1/";
+    space.set(directory, b"directory", &[], 0).await.unwrap();
+    space
+        .set(&format!("{directory}@[2]bool:true,false"), b"child", &[], 0)
+        .await
+        .unwrap();
+    space.commit().await.unwrap();
+    drop(space);
+
+    let mut space = S3Space::open(address).await.unwrap();
+    assert_eq!(
+        space.list(directory).await.unwrap(),
+        ["@[2]bool:true,false"]
+    );
+    assert_eq!(
+        &space.get(directory).await.unwrap().unwrap()[16..],
+        b"directory"
+    );
+    space
+        .copy_tree(directory, "/@[2]int32:0,-1/")
+        .await
+        .unwrap();
+    space.delete_tree(directory).await.unwrap();
+    space.commit().await.unwrap();
+    drop(space);
+
+    let mut reopened = S3Space::open(address).await.unwrap();
+    assert_eq!(reopened.list("/.text/").await.unwrap(), names);
+    for (index, name) in names.iter().enumerate() {
+        let path = format!("/.text/{name}");
+        assert_eq!(
+            &reopened.get(&path).await.unwrap().unwrap()[16..],
+            &[index as u8]
+        );
+    }
+    let copied = reopened
+        .get("/@[2]int32:0,-1/@[2]bool:true,false")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&copied[16..], b"child");
+}
+
+#[tokio::test]
 async fn commits_reject_concurrent_creation_and_stale_updates() {
     require_local_server();
     let address = "s3://kvspace-tests/conflict";
@@ -406,7 +492,7 @@ async fn multipart_copy_and_range_reads() {
     require_local_server();
     const PART: usize = 5 * 1024 * 1024;
     let address = "s3://kvspace-tests/multipart";
-    let key = "/@uint32:3";
+    let key = "/@[2]int32:47,-1";
     let mut original = S3Space::open(address).await.unwrap();
     let mut body = vec![7; 3 * PART];
     body[43] = 6;
