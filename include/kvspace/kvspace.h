@@ -27,8 +27,21 @@ typedef enum {
     KVSPACE_INT8, KVSPACE_INT16, KVSPACE_INT32, KVSPACE_INT64,
     KVSPACE_UINT8, KVSPACE_UINT16, KVSPACE_UINT32, KVSPACE_UINT64,
     KVSPACE_FLOAT8_E4M3, KVSPACE_FLOAT8_E5M2, KVSPACE_FLOAT16_E5M10, KVSPACE_FLOAT16_E8M7,
-    KVSPACE_FLOAT32_E8M23, KVSPACE_FLOAT64_E11M52, KVSPACE_FLOAT128_E15M112
+    KVSPACE_FLOAT32_E8M23, KVSPACE_FLOAT64_E11M52, KVSPACE_FLOAT128_E15M112,
+    KVSPACE_TYPE_INVALID = 255
 } kvspace_key_type_t;
+enum { KVSPACE_ARRAY_MAX_COUNT = 12 };
+static inline kvspace_key_type_t kvspaceArrayType(kvspace_key_type_t element, uint64_t count) {
+    if (element < KVSPACE_BOOL || element > KVSPACE_FLOAT64_E11M52 || !count || count > KVSPACE_ARRAY_MAX_COUNT)
+        return KVSPACE_TYPE_INVALID;
+    return (kvspace_key_type_t)((count << 4) | element);
+}
+static inline unsigned kvspaceArrayCount(kvspace_key_type_t type) {
+    return (unsigned)type > KVSPACE_FLOAT128_E15M112 ? (unsigned)type >> 4 : 0;
+}
+static inline kvspace_key_type_t kvspaceElementType(kvspace_key_type_t type) {
+    return kvspaceArrayCount(type) ? (kvspace_key_type_t)(type & 15) : type;
+}
 typedef struct {
     const void *data;
     uint64_t length;
@@ -36,7 +49,7 @@ typedef struct {
     uint32_t directory;
 } kvspace_segment_t;
 typedef enum {
-    KVSPACE_KEY_BINARY = 1, KVSPACE_KEY_SEGMENTS, KVSPACE_TEXT_LITERAL, KVSPACE_TEXT_STRICT
+    KVSPACE_KEY_BINARY = 1, KVSPACE_KEY_SEGMENTS, KVSPACE_TEXT_LITERAL, KVSPACE_TEXT_STRICT, KVSPACE_TEXT_PRINT
 } kvspace_key_format_t;
 typedef struct {
     kvspace_segment_t *members;

@@ -1,7 +1,7 @@
 # kvspace-durable
 
 Each S3 object holds one XValue. Opening a space issues one GET for the root
-index. Its immediate names populate a private KVSpace v0.3.45 cache. A missing
+index. Its immediate names populate a private KVSpace v0.3.46 cache. A missing
 root starts an empty space. Create the bucket before connecting.
 
 ## C interface
@@ -85,6 +85,41 @@ The service must implement conditional PUT with If-Match and If-None-Match.
 Range operations require S3 Range GET, conditional UploadPartCopy and
 CompleteMultipartUpload with If-Match. Check that the service enforces
 these headers before using concurrent writers.
+
+## Array keys
+
+An array of 1–12 elements of the same type occupies one segment. Elements
+can be booleans, signed or unsigned integers through 64 bits, or any KVSpace
+floating-point format through 64 bits. Floating-point identity includes
+the sign of zero and the exact NaN payload.
+
+With an anchor for `/.text/`, this C function reads the first eight bytes
+of the value at `/.text/@[2]int32:0,-1`.
+
+```c
+int read_slot(void *space, const kvspace_anchor_t *instructions, uint8_t output[8]) {
+    int32_t coordinate[] = {0, -1};
+    kvspace_segment_t slot = {
+        .data = coordinate, .length = sizeof coordinate,
+        .type = kvspaceArrayType(KVSPACE_INT32, 2)
+    };
+    return kvspaceRead(space, &slot, 1, instructions, KVSPACE_KEY_SEGMENTS,
+                       output, 8, 0, 0, 8);
+}
+```
+
+Pass the same segment to `kvspaceRealloc` and `kvspaceWrite`. Set
+`slot.directory = 1` to address the independent directory. Use
+`kvspaceListMembers` to get typed segments for subsequent calls.
+Rust callers pass the strict path to `S3Space` methods.
+
+For a space at `s3://example-bucket/project`, the array above is stored as
+`project/.text/@[2]int32:0,-1`. The string `project/.text/[0,-1]` and the
+directory `project/.text/@[2]int32:0,-1/` remain separate objects. Existing
+strings keep their original names. Use KVSpace v0.3.46 with Durable v0.3.37
+on every client before writing array keys. The command
+`kvspace -d --strict list /.text/` prints reusable names. The default
+display can show both the array and the string as `[0,-1]`.
 
 ## S3 keys and values
 
@@ -173,7 +208,7 @@ commit loses its private changes.
 
 ## Build and test
 
-Install Rust stable, Git, CMake, a C compiler and uv. From this repository run
+Install Rust stable, Git, CMake, a C compiler, jq and uv. From this repository run
 
 ```sh
 make native
@@ -182,7 +217,7 @@ make test
 make build
 ```
 
-The native build uses the same KVSpace commit as the Rust dependency.
+The native build takes the KVSpace source from Cargo's locked Git checkout.
 The C library is `target/release/libkvspace_durable.so` on Linux and
 `target/release/libkvspace_durable.dylib` on macOS. The intermediate Rust
 archive is internal. Use the shared library for C callers.

@@ -5,7 +5,8 @@ export RUSTFLAGS := -L native=$(KVSPACE_LIBRARY) -C link-arg=-Wl,-rpath,$(KVSPAC
 
 native:
 	git init -q target/kvspace
-	git -C target/kvspace fetch --depth=1 https://github.com/array2d/kvspace.git e90593a6c72bc078eec96d5b7744fb0f141025ed
+	manifest=$$(cargo metadata --locked --format-version 1 --filter-platform "$$(rustc --print host-tuple)" | jq -er '.packages[] | select(.name == "kvspace") | .manifest_path') && \
+	git -C target/kvspace fetch --depth=1 "$${manifest%/bindings/rust/Cargo.toml}" HEAD
 	git -C target/kvspace checkout --detach FETCH_HEAD
 	cd target/kvspace && ./ci/deps.sh
 	cmake -S target/kvspace -B target/kvspace/build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release -DCARGO_EXECUTABLE=OFF
@@ -38,7 +39,7 @@ try:
         method = request["REQUEST_METHOD"]
         if method == "GET" and path in ("/kvspace-tests/subtrees/a", "/kvspace-tests/subtrees/target"):
             sibling_reads.append(path)
-        if path == "/kvspace-tests/multipart/@uint32:3":
+        if path == "/kvspace-tests/multipart/@[2]int32:47,-1":
             transfers.append((method,request.get("HTTP_RANGE"),request.get("HTTP_X_AMZ_COPY_SOURCE_RANGE"),
                               int(request.get("CONTENT_LENGTH") or 0),request.get("HTTP_IF_MATCH"),
                               request.get("HTTP_X_AMZ_COPY_SOURCE_IF_MATCH")))
@@ -72,7 +73,13 @@ try:
     assert keys("tree/a") == {"tree/a","tree/a/",*("tree/a/"+name for name in
         ("3","@uint32:3","%40uint32:3","@bool:true","@float32.e8m23:0x80000000","栈","%FF%25"))}
     assert keys("pruning/") == {"pruning/"}
-    assert keys("native/") == {"native/", "native/a/", "native/a/@int8:-1"}
+    assert keys("native/") == {"native/", "native/a/", "native/a/@int8:-1", "native/a/@[2]int32:0,-1"}
+    index = client.get_object(Bucket="kvspace-tests", Key="arrays/.text/")["Body"].read()
+    assert index[16:25] == bytes(9) and index[-1] == 0
+    names = index[25:-1].decode().split("\0")
+    assert {"[0,1]", "@[2]int32:0,1", "@[2]uint8:0,47"} <= set(names)
+    assert keys("arrays/") == {"arrays/", "arrays/.text/", "arrays/@[2]int32:0,-1/",
+        "arrays/@[2]int32:0,-1/@[2]bool:true,false", *("arrays/.text/" + name for name in names)}
     assert keys("changes/") == {"changes/", "changes/dir/", "changes/dir/a", "changes/dir/b"}
     leaf_path = "dir/@uint32:3"
     assert ranges[-8:] == [("GET",""),("GET",""),("GET","dir/"),("GET",leaf_path),
@@ -175,19 +182,33 @@ int main(int count, char **arguments) {
     const char signed_key[] = "/a/@int8:-1";
     assert(!kvspaceKeyEncode(signed_key, sizeof signed_key - 1, NULL, KVSPACE_TEXT_STRICT, binary, sizeof binary, &length));
     assert(!kvspaceRealloc(store, binary, length, NULL, KVSPACE_KEY_BINARY, 8, 0, &offset));
+    int32_t coordinate[] = {0, -1};
+    kvspace_segment_t slot = {coordinate, sizeof coordinate, kvspaceArrayType(KVSPACE_INT32, 2), 0};
+    uint8_t encoded[11];
+    uint64_t size, position;
+    assert(!kvspaceKeyEncode(&slot, 1, &anchor, KVSPACE_KEY_SEGMENTS, encoded, sizeof encoded, &size));
+    assert(size == sizeof encoded);
+    assert(kvspaceRealloc(store, encoded, size - 1, &anchor, KVSPACE_KEY_BINARY, 8, 0, &position) == KVSPACE_INVALID);
+    assert(!kvspaceRealloc(store, &slot, 1, &anchor, KVSPACE_KEY_SEGMENTS, 8, 0, &position));
 #ifdef DURABLE
+    assert(!kvspaceWrite(store, encoded, size, &anchor, KVSPACE_KEY_BINARY, "__abcdefgh", 10, 2, 0, 8));
     assert(!kvspaceWrite(store, binary, length, NULL, KVSPACE_KEY_BINARY, "xxnewbytes", 10, 2, 0, 8));
     assert(!kvspaceWrite(store, "@int8:-1", 8, &anchor, KVSPACE_TEXT_STRICT, "abBY", 4, 2, 3, 2));
     assert(kvspaceWrite(store, binary, length, NULL, KVSPACE_KEY_BINARY, "bad", 3, 0, 7, 2) == KVSPACE_INVALID);
     assert(kvspaceWrite(store, binary, length, NULL, KVSPACE_KEY_BINARY, "bad", 3, UINT64_MAX, 0, 1) == KVSPACE_INVALID);
 #else
+    memcpy(kvspaceXvalueInProcessAddress(store) + position + KVSPACE_XVALUE_HEAD_LEN, "abcdefgh", 8);
     memcpy(kvspaceXvalueInProcessAddress(store) + offset + KVSPACE_XVALUE_HEAD_LEN, "newBYtes", 8);
 #endif
     kvspaceClose(store);
     assert(!remote || !errno);
     store = kvspaceConnect(address);
     assert(store);
+    assert(!kvspaceAnchorOf(store, "/a/", 3, NULL, KVSPACE_TEXT_STRICT, &anchor));
 #ifdef DURABLE
+    char selected[6] = ".....";
+    assert(!kvspaceRead(store, &slot, 1, &anchor, KVSPACE_KEY_SEGMENTS, selected, sizeof selected, 2, 1, 3));
+    assert(!strcmp(selected, ".cde."));
     char destination[8] = ".......";
     assert(!kvspaceRead(store, signed_key, sizeof signed_key - 1, NULL, KVSPACE_TEXT_STRICT, destination, 8, 2, 1, 4));
     assert(!strcmp(destination, ".wBYt.."));
@@ -202,9 +223,18 @@ int main(int count, char **arguments) {
     wire = kvspaceXvalueInProcessAddress(store) + offset;
     assert(kvspaceXvalueHeadStorage((kvspaceXvalueHead *)wire) == 3);
     assert(!memcmp(wire + KVSPACE_XVALUE_HEAD_LEN, "data\001\001\000X", 8));
-    kvspace_listing_t listing = {0};
+    kvspace_segment_t members[3];
+    uint8_t payload[sizeof coordinate + sizeof(uint32_t) + sizeof(int8_t)];
+    kvspace_listing_t listing = {.members = members, .member_capacity = 3, .data = payload, .data_capacity = sizeof payload};
     assert(!kvspaceListMembers(store, "/a/", 3, NULL, KVSPACE_TEXT_STRICT, &listing));
-    assert(listing.count == 2);
+    assert(listing.count == 3 && listing.bytes == sizeof payload);
+    assert(members[2].type == slot.type && members[2].length == sizeof coordinate && !members[2].directory);
+    assert(!memcmp(members[2].data, coordinate, sizeof coordinate));
+    assert(!kvspaceResolveOffset(store, members + 2, 1, &anchor, KVSPACE_KEY_SEGMENTS, &position));
+    assert(!memcmp(kvspaceXvalueInProcessAddress(store) + position + KVSPACE_XVALUE_HEAD_LEN, "abcdefgh", 8));
+    const char strict[] = "/a/@[2]int32:0,-1";
+    assert(!kvspaceResolveOffset(store, strict, sizeof strict - 1, NULL, KVSPACE_TEXT_STRICT, &offset));
+    assert(offset == position);
     void *stale = remote ? kvspaceConnect(address) : NULL;
     if (stale) assert(!kvspaceListMembers(stale, "/a/", 3, NULL, KVSPACE_TEXT_STRICT, &listing));
     assert(!kvspaceFree(store, binary, length, NULL, KVSPACE_KEY_BINARY));
